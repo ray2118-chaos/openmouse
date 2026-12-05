@@ -17,7 +17,7 @@ A lightweight, open-source gaming mouse configuration app built in Rust.
 
 ## Install
 
-Download `OpenMouse-Setup.exe` from Releases and run it, or build from source with `cargo build --release -p mouse-app`.
+Download **[OpenMouse-Setup.exe](https://github.com/ray2118-chaos/openmouse/releases/latest/download/OpenMouse-Setup.exe)** from **[Releases](https://github.com/ray2118-chaos/openmouse/releases)** and run it, or build from source with `cargo build --release -p mouse-app`.
 
 ## Credits
 
