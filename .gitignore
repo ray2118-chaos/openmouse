@@ -1,0 +1,5 @@
+/target/
+/installer/Output/
+*.7z
+*.zip
+*.log

@@ -1,0 +1,36 @@
+[package]
+name = "mouse-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "openmouse"
+path = "src/main.rs"
+
+[dependencies]
+mouse-core = { path = "../mouse-core" }
+mouse-devices = { path = "../mouse-devices" }
+mouse-audio = { path = "../mouse-audio" }
+serde.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.38", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "clipboard",
+    "wayland",
+    "x11",
+    "accesskit",
+] }
+tray-icon = "0.28"
+png = "0.18"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
