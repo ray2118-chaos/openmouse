@@ -93,6 +93,10 @@ mod platform {
         };
         ok != 0
     }
+
+    pub fn is_scroll_speed_supported() -> bool {
+        true
+    }
 }
 
 #[cfg(not(windows))]
@@ -100,46 +104,269 @@ mod platform {
     use super::*;
     use std::process::Command;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LinuxDesktop {
+        Gnome,
+        Kde,
+        Other,
+    }
+
+    fn detect_desktop() -> LinuxDesktop {
+        let env_str = format!(
+            "{} {}",
+            std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+            std::env::var("DESKTOP_SESSION").unwrap_or_default()
+        )
+        .to_lowercase();
+        if env_str.contains("kde") || env_str.contains("plasma") {
+            LinuxDesktop::Kde
+        } else if env_str.contains("gnome") || env_str.contains("cinnamon") || env_str.contains("unity")
+        {
+            LinuxDesktop::Gnome
+        } else {
+            LinuxDesktop::Other
+        }
+    }
+
+    fn level_to_unit_range(level: u8) -> f32 {
+        let lvl = clamp_level(level);
+        ((lvl - MIN_LEVEL) as f32 / (MAX_LEVEL - MIN_LEVEL) as f32) * 2.0 - 1.0
+    }
+
+    fn unit_range_to_level(v: f32) -> u8 {
+        let lvl = (((v.clamp(-1.0, 1.0) + 1.0) / 2.0) * (MAX_LEVEL - MIN_LEVEL) as f32
+            + MIN_LEVEL as f32)
+            .round();
+        clamp_level(lvl as u8)
+    }
+
+    fn kde_tool(base: &str) -> Option<String> {
+        for cand in [format!("{base}6"), format!("{base}5")] {
+            if Command::new(&cand).arg("--help").output().is_ok() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    fn kde_reconfigure_kwin() {
+        for bus_tool in ["qdbus6", "qdbus", "gdbus"] {
+            let status = if bus_tool == "gdbus" {
+                Command::new("gdbus")
+                    .args([
+                        "call",
+                        "--session",
+                        "--dest",
+                        "org.kde.KWin",
+                        "--object-path",
+                        "/KWin",
+                        "--method",
+                        "org.kde.KWin.reconfigure",
+                    ])
+                    .output()
+            } else {
+                Command::new(bus_tool)
+                    .args(["org.kde.KWin", "/KWin", "reconfigure"])
+                    .output()
+            };
+            if let Ok(out) = status
+                && out.status.success()
+            {
+                break;
+            }
+        }
+    }
+
+    fn xinput_pointer_ids() -> Vec<String> {
+        let Ok(out) = Command::new("xinput").args(["list", "--short"]).output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut ids = Vec::new();
+        for line in text.lines() {
+            if !line.contains("slave  pointer") {
+                continue;
+            }
+            if let Some(pos) = line.find("id=") {
+                let rest = &line[pos + 3..];
+                let id: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !id.is_empty() {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
     pub fn get_mouse_sensitivity() -> Option<u8> {
-        let out = Command::new("gsettings")
-            .args(["get", "org.gnome.desktop.peripherals.mouse", "speed"])
+        match detect_desktop() {
+            LinuxDesktop::Gnome => {
+                let out = Command::new("gsettings")
+                    .args(["get", "org.gnome.desktop.peripherals.mouse", "speed"])
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let s = String::from_utf8_lossy(&out.stdout);
+                let v: f32 = s.trim().parse().ok()?;
+                Some(unit_range_to_level(v))
+            }
+            LinuxDesktop::Kde => {
+                let reader = kde_tool("kreadconfig")?;
+                let out = Command::new(reader)
+                    .args([
+                        "--file",
+                        "kcminputrc",
+                        "--group",
+                        "Mouse",
+                        "--key",
+                        "XLbInptPointerAcceleration",
+                    ])
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let s = String::from_utf8_lossy(&out.stdout);
+                let v: f32 = s.trim().parse().ok()?;
+                Some(unit_range_to_level(v))
+            }
+            LinuxDesktop::Other => {
+                for id in xinput_pointer_ids() {
+                    if let Ok(out) = Command::new("xinput").args(["list-props", &id]).output()
+                        && out.status.success()
+                    {
+                        let txt = String::from_utf8_lossy(&out.stdout);
+                        for line in txt.lines() {
+                            if line.contains("libinput Accel Speed (")
+                                && let Some(val) = line.rsplit(':').next()
+                                && let Ok(v) = val.trim().parse::<f32>()
+                            {
+                                return Some(unit_range_to_level(v));
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    pub fn set_mouse_sensitivity(level: u8) -> bool {
+        let scaled = level_to_unit_range(level);
+        match detect_desktop() {
+            LinuxDesktop::Gnome => Command::new("gsettings")
+                .args([
+                    "set",
+                    "org.gnome.desktop.peripherals.mouse",
+                    "speed",
+                    &format!("{scaled:.3}"),
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false),
+            LinuxDesktop::Kde => {
+                let Some(writer) = kde_tool("kwriteconfig") else {
+                    return false;
+                };
+                let ok = Command::new(writer)
+                    .args([
+                        "--file",
+                        "kcminputrc",
+                        "--group",
+                        "Mouse",
+                        "--key",
+                        "XLbInptPointerAcceleration",
+                        &format!("{scaled:.3}"),
+                    ])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    kde_reconfigure_kwin();
+                }
+                ok
+            }
+            LinuxDesktop::Other => {
+                let mut any = false;
+                for id in xinput_pointer_ids() {
+                    if Command::new("xinput")
+                        .args(["set-prop", &id, "libinput Accel Speed", &format!("{scaled:.3}")])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                    {
+                        any = true;
+                    }
+                }
+                any
+            }
+        }
+    }
+
+    pub fn get_scroll_speed() -> Option<u8> {
+        if detect_desktop() != LinuxDesktop::Kde {
+            return None;
+        }
+        let reader = kde_tool("kreadconfig")?;
+        let out = Command::new(reader)
+            .args([
+                "--file",
+                "kcminputrc",
+                "--group",
+                "Mouse",
+                "--key",
+                "ScrollFactor",
+            ])
             .output()
             .ok()?;
         if !out.status.success() {
             return None;
         }
         let s = String::from_utf8_lossy(&out.stdout);
-        let v: f32 = s.trim().parse().ok()?;
-        let lvl = (((v + 1.0) / 2.0) * (MAX_LEVEL - MIN_LEVEL) as f32 + MIN_LEVEL as f32).round();
-        Some(clamp_level(lvl as u8))
+        let factor: f32 = s.trim().parse().ok()?;
+        Some(clamp_level((factor * 3.0).round() as u8))
     }
 
-    pub fn set_mouse_sensitivity(level: u8) -> bool {
-        let lvl = clamp_level(level);
-        let scaled = ((lvl - MIN_LEVEL) as f32 / (MAX_LEVEL - MIN_LEVEL) as f32) * 2.0 - 1.0;
-        Command::new("gsettings")
+    pub fn set_scroll_speed(level: u8) -> bool {
+        if detect_desktop() != LinuxDesktop::Kde {
+            return false;
+        }
+        let Some(writer) = kde_tool("kwriteconfig") else {
+            return false;
+        };
+        let factor = (clamp_level(level) as f32 / 3.0).clamp(0.2, 4.0);
+        let ok = Command::new(writer)
             .args([
-                "set",
-                "org.gnome.desktop.peripherals.mouse",
-                "speed",
-                &format!("{scaled:.3}"),
+                "--file",
+                "kcminputrc",
+                "--group",
+                "Mouse",
+                "--key",
+                "ScrollFactor",
+                &format!("{factor:.2}"),
             ])
             .status()
             .map(|s| s.success())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        if ok {
+            kde_reconfigure_kwin();
+        }
+        ok
     }
 
-    pub fn get_scroll_speed() -> Option<u8> {
-        None
-    }
-
-    pub fn set_scroll_speed(_level: u8) -> bool {
-        false
+    pub fn is_scroll_speed_supported() -> bool {
+        detect_desktop() == LinuxDesktop::Kde
     }
 }
 
 pub use platform::{
-    get_mouse_sensitivity, get_scroll_speed, set_mouse_sensitivity, set_scroll_speed,
+    get_mouse_sensitivity, get_scroll_speed, is_scroll_speed_supported, set_mouse_sensitivity,
+    set_scroll_speed,
 };
 
 #[cfg(test)]

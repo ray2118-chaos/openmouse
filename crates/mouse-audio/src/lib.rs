@@ -134,7 +134,264 @@ mod win_wasapi {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod linux_pulse {
+    use super::AudioSample;
+    use libloading::{Library, Symbol};
+    use mouse_core::AudioSource;
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    const PA_STREAM_RECORD: c_int = 2;
+    #[cfg(target_endian = "little")]
+    const PA_SAMPLE_FLOAT32NE: c_int = 5;
+    #[cfg(target_endian = "big")]
+    const PA_SAMPLE_FLOAT32NE: c_int = 6;
+
+    #[repr(C)]
+    struct PaSampleSpec {
+        format: c_int,
+        rate: u32,
+        channels: u8,
+    }
+
+    #[repr(C)]
+    struct PaBufferAttr {
+        maxlength: u32,
+        tlength: u32,
+        prebuf: u32,
+        minreq: u32,
+        fragsize: u32,
+    }
+
+    type PaSimpleNewFn = unsafe extern "C" fn(
+        server: *const c_char,
+        name: *const c_char,
+        dir: c_int,
+        dev: *const c_char,
+        stream_name: *const c_char,
+        ss: *const PaSampleSpec,
+        map: *const c_void,
+        attr: *const PaBufferAttr,
+        error: *mut c_int,
+    ) -> *mut c_void;
+
+    type PaSimpleReadFn =
+        unsafe extern "C" fn(s: *mut c_void, data: *mut c_void, bytes: usize, error: *mut c_int) -> c_int;
+    type PaSimpleFreeFn = unsafe extern "C" fn(s: *mut c_void);
+
+    struct SharedState {
+        peak_bits: AtomicU32,
+        available: AtomicBool,
+        stop: AtomicBool,
+        source_mode: AtomicU8,
+        reopen: AtomicBool,
+    }
+
+    pub struct PeakReader {
+        shared: Arc<SharedState>,
+        smoothed: f32,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    fn source_to_u8(s: AudioSource) -> u8 {
+        match s {
+            AudioSource::SystemOutput => 0,
+            AudioSource::Microphone => 1,
+        }
+    }
+
+    fn resolve_monitor_device() -> Option<String> {
+        let out = Command::new("pactl").args(["get-default-sink"]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if sink.is_empty() {
+            None
+        } else {
+            Some(format!("{sink}.monitor"))
+        }
+    }
+
+    impl PeakReader {
+        pub fn new(source: AudioSource) -> Self {
+            let shared = Arc::new(SharedState {
+                peak_bits: AtomicU32::new(0.0f32.to_bits()),
+                available: AtomicBool::new(false),
+                stop: AtomicBool::new(false),
+                source_mode: AtomicU8::new(source_to_u8(source)),
+                reopen: AtomicBool::new(false),
+            });
+
+            let st = Arc::clone(&shared);
+            let worker = thread::Builder::new()
+                .name("openmouse-audio".into())
+                .spawn(move || run_capture_loop(st))
+                .ok();
+
+            Self {
+                shared,
+                smoothed: 0.0,
+                worker,
+            }
+        }
+
+        pub fn set_source(&mut self, source: AudioSource) {
+            let next = source_to_u8(source);
+            if self.shared.source_mode.swap(next, Ordering::Relaxed) != next {
+                self.shared.reopen.store(true, Ordering::Relaxed);
+                self.smoothed = 0.0;
+            }
+        }
+
+        pub fn sample(&mut self, gain: f32) -> AudioSample {
+            let available = self.shared.available.load(Ordering::Relaxed);
+            if !available {
+                self.smoothed *= 0.85;
+                return AudioSample {
+                    raw_peak: 0.0,
+                    smoothed: self.smoothed,
+                    available: false,
+                };
+            }
+            let raw = f32::from_bits(self.shared.peak_bits.load(Ordering::Relaxed));
+            let scaled = (raw * gain.clamp(0.25, 4.0)).clamp(0.0, 1.0);
+            let alpha = if scaled > self.smoothed { 0.55 } else { 0.16 };
+            self.smoothed += (scaled - self.smoothed) * alpha;
+            AudioSample {
+                raw_peak: raw,
+                smoothed: self.smoothed.clamp(0.0, 1.0),
+                available: true,
+            }
+        }
+    }
+
+    impl Drop for PeakReader {
+        fn drop(&mut self) {
+            self.shared.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.worker.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn run_capture_loop(shared: Arc<SharedState>) {
+        let Ok(lib) = (unsafe { Library::new("libpulse-simple.so.0") }) else {
+            return;
+        };
+        let Ok((pa_new, pa_read, pa_free)) = (unsafe {
+            let f_new: Symbol<PaSimpleNewFn> = match lib.get(b"pa_simple_new\0") {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let f_read: Symbol<PaSimpleReadFn> = match lib.get(b"pa_simple_read\0") {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let f_free: Symbol<PaSimpleFreeFn> = match lib.get(b"pa_simple_free\0") {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            Ok::<_, ()>((*f_new, *f_read, *f_free))
+        }) else {
+            return;
+        };
+
+        let app_name = CString::new("OpenMouse").unwrap();
+        let stream_name = CString::new("Audio Peak").unwrap();
+        let ss = PaSampleSpec {
+            format: PA_SAMPLE_FLOAT32NE,
+            rate: 48_000,
+            channels: 2,
+        };
+        let attr = PaBufferAttr {
+            maxlength: u32::MAX,
+            tlength: u32::MAX,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: 1024,
+        };
+        let mut buf = [0.0f32; 512];
+        let byte_len = std::mem::size_of_val(&buf);
+
+        while !shared.stop.load(Ordering::Relaxed) {
+            shared.reopen.store(false, Ordering::Relaxed);
+            let mode = shared.source_mode.load(Ordering::Relaxed);
+
+            let candidates: Vec<Option<CString>> = if mode == 0 {
+                let mut v = vec![CString::new("@DEFAULT_MONITOR@").ok()];
+                if let Some(mon) = resolve_monitor_device() {
+                    v.push(CString::new(mon).ok());
+                }
+                v
+            } else {
+                vec![None]
+            };
+
+            let mut handle: *mut c_void = std::ptr::null_mut();
+            for cand in candidates {
+                let dev_ptr = cand.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
+                let mut err: c_int = 0;
+                handle = unsafe {
+                    pa_new(
+                        std::ptr::null(),
+                        app_name.as_ptr(),
+                        PA_STREAM_RECORD,
+                        dev_ptr,
+                        stream_name.as_ptr(),
+                        &ss,
+                        std::ptr::null(),
+                        &attr,
+                        &mut err,
+                    )
+                };
+                if !handle.is_null() {
+                    break;
+                }
+            }
+
+            if handle.is_null() {
+                shared.available.store(false, Ordering::Relaxed);
+                for _ in 0..10 {
+                    if shared.stop.load(Ordering::Relaxed) || shared.reopen.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                }
+                continue;
+            }
+
+            shared.available.store(true, Ordering::Relaxed);
+            while !shared.stop.load(Ordering::Relaxed) && !shared.reopen.load(Ordering::Relaxed) {
+                let mut err: c_int = 0;
+                let rc = unsafe {
+                    pa_read(handle, buf.as_mut_ptr().cast(), byte_len, &mut err)
+                };
+                if rc < 0 {
+                    break;
+                }
+                let mut peak = 0.0f32;
+                for &s in &buf {
+                    let a = s.abs();
+                    if a > peak {
+                        peak = a;
+                    }
+                }
+                shared.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+            }
+
+            unsafe { pa_free(handle) };
+            shared.available.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
 mod fallback {
     use super::AudioSample;
     pub use mouse_core::AudioSource;
@@ -158,7 +415,9 @@ mod fallback {
 
 #[cfg(windows)]
 pub use win_wasapi::PeakReader;
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use linux_pulse::PeakReader;
+#[cfg(all(not(windows), not(target_os = "linux")))]
 pub use fallback::PeakReader;
 
 #[cfg(test)]

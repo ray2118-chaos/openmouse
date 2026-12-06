@@ -10,7 +10,8 @@ use eframe::egui::{self, Color32, RichText, Stroke};
 use mouse_core::geometry::MouseShape;
 use mouse_core::os_mouse::{
     MAX_LEVEL as OS_MAX, MIN_LEVEL as OS_MIN, clamp_level as clamp_os_level,
-    get_mouse_sensitivity, get_scroll_speed, set_mouse_sensitivity, set_scroll_speed,
+    get_mouse_sensitivity, get_scroll_speed, is_scroll_speed_supported, set_mouse_sensitivity,
+    set_scroll_speed,
 };
 use mouse_core::storage::{AppState, load_app_state, save_app_state};
 use mouse_core::{
@@ -85,7 +86,7 @@ pub struct OpenMouseApp {
 
     mouse_view: MouseViewState,
     tray: Option<TrayController>,
-    gui_guard: Option<crate::win_ipc::MutexGuard>,
+    gui_guard: Option<crate::app_ipc::MutexGuard>,
     bg_tx: mpsc::Sender<BgCommand>,
     bg_rx: mpsc::Receiver<BgEvent>,
     stop_flag: Arc<AtomicBool>,
@@ -93,13 +94,16 @@ pub struct OpenMouseApp {
     last_frame: Instant,
     next_sync_at: Option<Instant>,
     active_led_before_off: u8,
+    window_width: f32,
+    window_height: f32,
+    window_maximized: bool,
 }
 
 impl OpenMouseApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         tray: Option<TrayController>,
-        gui_guard: Option<crate::win_ipc::MutexGuard>,
+        gui_guard: Option<crate::app_ipc::MutexGuard>,
     ) -> Self {
         t::install_fonts_and_style(&cc.egui_ctx);
 
@@ -163,8 +167,17 @@ impl OpenMouseApp {
             ctx_ff00.request_repaint();
         });
 
+        if let Some(guard) = &gui_guard {
+            let wake_ctx = cc.egui_ctx.clone();
+            guard.set_wake(Box::new(move || wake_ctx.request_repaint()));
+        }
+
         let os_sens = get_mouse_sensitivity().unwrap_or(clamp_os_level(saved.os_sensitivity));
         let os_scr = get_scroll_speed().unwrap_or(clamp_os_level(saved.os_scroll_speed));
+
+        let win_w = saved.window_width.clamp(960.0, 3840.0);
+        let win_h = saved.window_height.clamp(660.0, 2160.0);
+        let win_max = saved.window_maximized;
 
         let mut mouse_view = MouseViewState {
             selected_btn: saved.selected_btn,
@@ -224,6 +237,9 @@ impl OpenMouseApp {
             last_frame: Instant::now(),
             next_sync_at: None,
             active_led_before_off: 3,
+            window_width: win_w,
+            window_height: win_h,
+            window_maximized: win_max,
         };
 
         if connected_init {
@@ -267,6 +283,9 @@ impl OpenMouseApp {
             os_sensitivity: self.os_sensitivity,
             os_scroll_speed: self.os_scroll_speed,
             saved_swatches: self.saved_swatches.iter().map(|c| c.to_hex()).collect(),
+            window_width: self.window_width,
+            window_height: self.window_height,
+            window_maximized: self.window_maximized,
             last_header_hex: Some(hex_encode(&self.orig_state.header_bytes)),
             last_config_hex: Some(hex_encode(&self.orig_state.raw_config)),
             draft_config_hex: if self.dirty {
@@ -588,7 +607,7 @@ impl OpenMouseApp {
     }
 
     fn show_buttons_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Onboard hardware profile (4 flash profiles)").color(t::TEXT_2));
+        ui.label(RichText::new("Mouse Profile").size(15.5).color(t::TEXT_2));
         ui.horizontal(|ui| {
             for (idx, pname) in self.caps.profile_names.iter().enumerate() {
                 let checked = self.draft_state.active_profile == idx;
@@ -922,6 +941,7 @@ impl OpenMouseApp {
                 "{} — all 8 buttons",
                 self.caps.profile_names[self.draft_state.active_profile]
             ))
+            .size(15.0)
             .color(t::TEXT_2),
         );
         let overview = self
@@ -940,7 +960,7 @@ impl OpenMouseApp {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        ui.label(RichText::new(overview).monospace().size(12.5).color(t::TEXT));
+        ui.label(RichText::new(overview).monospace().size(14.5).color(t::TEXT));
 
         ui.add_space(6.0);
         if glow_button(
@@ -1225,7 +1245,7 @@ impl OpenMouseApp {
         if spec.audio_reactive {
             ui.add_space(6.0);
             hline(ui);
-            ui.label(RichText::new("Sound-reactive style (Wave / Flicker / Starlight)").color(t::TEXT_2));
+            ui.label(RichText::new("Sound reactive style").color(t::TEXT_2));
             ui.horizontal(|ui| {
                 for sm in [
                     SoundReactiveMode::Wave,
@@ -1241,7 +1261,7 @@ impl OpenMouseApp {
                 }
             });
             ui.add_space(4.0);
-            ui.label(RichText::new("Audio input source (WASAPI)").color(t::TEXT_2));
+            ui.label(RichText::new("Audio input source").color(t::TEXT_2));
             ui.horizontal(|ui| {
                 for src in [AudioSource::SystemOutput, AudioSource::Microphone] {
                     if animated_pill_button(ui, src.label(), self.audio_source == src).clicked() {
@@ -1273,13 +1293,6 @@ impl OpenMouseApp {
                         .text(format!("{}%", (self.audio_level_ui * 100.0).round() as u8)),
                 );
             });
-            ui.label(
-                RichText::new(
-                    "Keeps reacting smoothly in background tray mode when window closes.",
-                )
-                .size(12.5)
-                .color(t::TEXT_3),
-            );
         }
 
         // Button response per-button matrix (ONLY shown in Mode 12)
@@ -1347,14 +1360,14 @@ impl OpenMouseApp {
         ui.add_space(8.0);
         hline(ui);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Live preview on mouse (RAM)").color(t::TEXT_2));
+            ui.label(RichText::new("Live preview").color(t::TEXT_2));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if toggle_switch(ui, &mut self.auto_preview).changed() {
                     self.save_local_state();
                 }
             });
         });
-        if glow_button(ui, "Send Live RAM Preview Now", false, self.connected).clicked() {
+        if glow_button(ui, "Send Live Preview Now", false, self.connected).clicked() {
             if self.connected {
                 let _ = self
                     .bg_tx
@@ -1419,21 +1432,25 @@ impl OpenMouseApp {
             self.info_banner = format!("Mouse sensitivity -> {}/11", self.os_sensitivity);
         }
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Scroll wheel speed").color(t::TEXT_2));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} / 11", self.os_scroll_speed))
-                        .monospace()
-                        .color(t::TEXT),
-                );
+        let scroll_supported = is_scroll_speed_supported();
+        ui.add_enabled_ui(scroll_supported, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Scroll wheel speed").color(t::TEXT_2));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = if scroll_supported {
+                        format!("{} / 11", self.os_scroll_speed)
+                    } else {
+                        "N/A".to_string()
+                    };
+                    ui.label(RichText::new(lbl).monospace().color(t::TEXT));
+                });
             });
+            if red_slider(ui, &mut self.os_scroll_speed, OS_MIN..=OS_MAX, Some(1.0)).changed() {
+                let _ = set_scroll_speed(self.os_scroll_speed);
+                self.mark_dirty();
+                self.info_banner = format!("Scroll wheel speed -> {}/11", self.os_scroll_speed);
+            }
         });
-        if red_slider(ui, &mut self.os_scroll_speed, OS_MIN..=OS_MAX, Some(1.0)).changed() {
-            let _ = set_scroll_speed(self.os_scroll_speed);
-            self.mark_dirty();
-            self.info_banner = format!("Scroll wheel speed -> {}/11", self.os_scroll_speed);
-        }
 
         // DPI stages placed cleanly at the bottom of the DPI & Polling tab
         hline(ui);
@@ -1512,11 +1529,29 @@ impl eframe::App for OpenMouseApp {
         // Smooth audio level bar interpolation
         self.audio_level_ui += (self.audio_level - self.audio_level_ui) * (dt * 14.0).min(1.0);
 
+        let cur_max = ctx.input(|i| i.viewport().maximized.unwrap_or(self.window_maximized));
+        self.window_maximized = cur_max;
+        if !cur_max {
+            let sz = ctx.content_rect().size();
+            if sz.x >= 960.0 && sz.y >= 660.0 {
+                self.window_width = sz.x;
+                self.window_height = sz.y;
+            }
+        }
+
         if ctx.input(|i| i.viewport().close_requested())
             && !self.quitting
             && self.minimize_to_tray_on_close
         {
             self.trigger_minimize_to_tray(&ctx);
+        }
+
+        if let Some(guard) = &self.gui_guard
+            && guard.take_focus_request()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 
         self.process_bg_events(&ctx);

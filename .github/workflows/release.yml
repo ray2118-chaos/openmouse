@@ -1,0 +1,173 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (without leading v, e.g. 1.0.0)'
+        required: false
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --locked -p mouse-app
+
+      - name: Ensure Inno Setup 6
+        shell: powershell
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Build Windows installer
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          & $iscc "installer\openmouse.iss"
+          Copy-Item "installer\Output\OpenMouse-Setup.exe" "dist\OpenMouse-Setup.exe"
+          Copy-Item "target\release\openmouse.exe" "dist\openmouse-windows-x86_64.exe"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: dist/*
+
+  build-linux:
+    name: Linux (x86_64 - DEB / RPM / AppImage / Tarball)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libudev-dev libxkbcommon-dev libwayland-dev libx11-dev libgl1-mesa-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --locked -p mouse-app
+
+      - name: Resolve package version
+        id: ver
+        run: |
+          RAW="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.version }}" ]; then
+            RAW="${{ github.event.inputs.version }}"
+          fi
+          CLEAN="${RAW#v}"
+          if ! echo "$CLEAN" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            CLEAN="1.0.0"
+          fi
+          echo "version=$CLEAN" >> "$GITHUB_OUTPUT"
+
+      - name: Package DEB and RPM via nfpm
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p dist
+          NFPM_VER="2.41.1"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" -o /tmp/nfpm.tar.gz
+          tar -xzf /tmp/nfpm.tar.gz -C /tmp nfpm
+          chmod +x packaging/linux/deb-scripts/postinst packaging/linux/deb-scripts/postrm
+          /tmp/nfpm pkg -f packaging/linux/nfpm.yaml -p deb -t "dist/openmouse_${VERSION}_amd64.deb"
+          /tmp/nfpm pkg -f packaging/linux/nfpm.yaml -p rpm -t "dist/openmouse-${VERSION}-1.x86_64.rpm"
+
+      - name: Package portable tarball
+        run: |
+          mkdir -p /tmp/openmouse-linux-x86_64 dist
+          cp target/release/openmouse /tmp/openmouse-linux-x86_64/
+          cp packaging/linux/60-openmouse.rules /tmp/openmouse-linux-x86_64/
+          cp packaging/linux/io.openmouse.OpenMouse.desktop /tmp/openmouse-linux-x86_64/
+          cp packaging/linux/openmouse.png /tmp/openmouse-linux-x86_64/
+          cp packaging/linux/install.sh /tmp/openmouse-linux-x86_64/
+          cp packaging/linux/uninstall.sh /tmp/openmouse-linux-x86_64/
+          chmod +x /tmp/openmouse-linux-x86_64/openmouse /tmp/openmouse-linux-x86_64/install.sh /tmp/openmouse-linux-x86_64/uninstall.sh
+          tar -C /tmp -czf "dist/openmouse-linux-x86_64.tar.gz" openmouse-linux-x86_64
+
+      - name: Package AppImage
+        run: |
+          mkdir -p /tmp/AppDir/usr/bin /tmp/AppDir/usr/share/icons/hicolor/256x256/apps dist
+          cp target/release/openmouse /tmp/AppDir/usr/bin/openmouse
+          chmod +x /tmp/AppDir/usr/bin/openmouse
+          cp packaging/linux/io.openmouse.OpenMouse.desktop /tmp/AppDir/io.openmouse.OpenMouse.desktop
+          cp packaging/linux/openmouse.png /tmp/AppDir/io.openmouse.OpenMouse.png
+          cp packaging/linux/openmouse.png /tmp/AppDir/.DirIcon
+          cp packaging/linux/openmouse.png /tmp/AppDir/usr/share/icons/hicolor/256x256/apps/io.openmouse.OpenMouse.png
+          cat <<'EOF' > /tmp/AppDir/AppRun
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/openmouse" "$@"
+          EOF
+          chmod +x /tmp/AppDir/AppRun
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool /tmp/AppDir "dist/OpenMouse-linux-x86_64.AppImage"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: dist/*
+
+  publish-release:
+    name: Create Checksums & Publish Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload bundled release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-with-sha256
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

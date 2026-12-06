@@ -17,18 +17,27 @@ pub struct TrayController {
     sound_reactive: bool,
     #[cfg(windows)]
     popup: win_popup::DarkTrayPopup,
+    #[cfg(not(windows))]
+    menu: unix_menu::UnixTrayMenu,
 }
 
 impl TrayController {
     pub fn new() -> Result<Self, String> {
         let icon = load_tray_icon()?;
-        let tray = TrayIconBuilder::new()
+        #[cfg(not(windows))]
+        let menu = unix_menu::UnixTrayMenu::new()?;
+
+        let builder = TrayIconBuilder::new()
             .with_tooltip("OpenMouse")
-            .with_icon(icon)
-            .build()
-            .map_err(|e| e.to_string())?;
+            .with_icon(icon);
+        #[cfg(not(windows))]
+        let builder = builder.with_menu(Box::new(menu.root.clone()));
+
+        let tray = builder.build().map_err(|e| e.to_string())?;
 
         let (action_tx, action_rx) = mpsc::channel();
+        #[cfg(not(windows))]
+        let _ = &action_tx;
 
         Ok(Self {
             _tray: tray,
@@ -37,16 +46,28 @@ impl TrayController {
             sound_reactive: false,
             #[cfg(windows)]
             popup: win_popup::DarkTrayPopup::new(action_tx)?,
+            #[cfg(not(windows))]
+            menu,
         })
     }
 
     pub fn set_state(&mut self, active_profile: usize, sound_reactive: bool) {
-        self.active_profile = active_profile.min(3);
+        let next_prof = active_profile.min(3);
+        #[cfg(not(windows))]
+        if next_prof != self.active_profile || sound_reactive != self.sound_reactive {
+            self.menu.sync_checks(next_prof, sound_reactive);
+        }
+        self.active_profile = next_prof;
         self.sound_reactive = sound_reactive;
     }
 
     pub fn poll_action(&mut self) -> Option<TrayAction> {
         if let Ok(act) = self.action_rx.try_recv() {
+            return Some(act);
+        }
+
+        #[cfg(not(windows))]
+        if let Some(act) = self.menu.poll_event() {
             return Some(act);
         }
 
@@ -69,6 +90,84 @@ impl TrayController {
             }
         }
         None
+    }
+}
+
+#[cfg(not(windows))]
+mod unix_menu {
+    use super::TrayAction;
+    use tray_icon::menu::{
+        CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
+    };
+
+    pub struct UnixTrayMenu {
+        pub root: Menu,
+        id_show: MenuId,
+        profiles: [CheckMenuItem; 4],
+        sound: CheckMenuItem,
+        id_quit: MenuId,
+    }
+
+    impl UnixTrayMenu {
+        pub fn new() -> Result<Self, String> {
+            let root = Menu::new();
+            let show = MenuItem::new("Show / Hide OpenMouse", true, None);
+            let p0 = CheckMenuItem::new("Profile: Office", true, true, None);
+            let p1 = CheckMenuItem::new("Profile: Gaming", true, false, None);
+            let p2 = CheckMenuItem::new("Profile: Media", true, false, None);
+            let p3 = CheckMenuItem::new("Profile: Custom", true, false, None);
+            let sound = CheckMenuItem::new("Sound Reactive", true, false, None);
+            let quit = MenuItem::new("Quit OpenMouse", true, None);
+
+            root.append_items(&[
+                &show,
+                &PredefinedMenuItem::separator(),
+                &p0,
+                &p1,
+                &p2,
+                &p3,
+                &PredefinedMenuItem::separator(),
+                &sound,
+                &PredefinedMenuItem::separator(),
+                &quit,
+            ])
+            .map_err(|e| e.to_string())?;
+
+            Ok(Self {
+                root,
+                id_show: show.id().clone(),
+                profiles: [p0, p1, p2, p3],
+                sound,
+                id_quit: quit.id().clone(),
+            })
+        }
+
+        pub fn sync_checks(&self, active_profile: usize, sound_reactive: bool) {
+            for (i, item) in self.profiles.iter().enumerate() {
+                item.set_checked(i == active_profile);
+            }
+            self.sound.set_checked(sound_reactive);
+        }
+
+        pub fn poll_event(&self) -> Option<TrayAction> {
+            while let Ok(ev) = MenuEvent::receiver().try_recv() {
+                if ev.id == self.id_show {
+                    return Some(TrayAction::ToggleShowHide);
+                }
+                if ev.id == self.id_quit {
+                    return Some(TrayAction::Quit);
+                }
+                if ev.id == *self.sound.id() {
+                    return Some(TrayAction::ToggleSoundReactive);
+                }
+                for (i, item) in self.profiles.iter().enumerate() {
+                    if ev.id == *item.id() {
+                        return Some(TrayAction::SwitchProfile(i));
+                    }
+                }
+            }
+            None
+        }
     }
 }
 

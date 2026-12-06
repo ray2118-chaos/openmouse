@@ -1,0 +1,4 @@
+# OpenMouse udev rules for user-space HID access (no root required)
+# Instant Microelectronics / Ant Esports GM320 (30FA:1440)
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1440", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="30fa", ATTRS{idProduct}=="1440", MODE="0660", TAG+="uaccess"

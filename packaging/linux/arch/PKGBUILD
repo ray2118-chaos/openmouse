@@ -1,0 +1,26 @@
+pkgname=openmouse
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Lightweight open-source gaming mouse configuration app"
+arch=('x86_64')
+url="https://github.com/ray2118-chaos/openmouse"
+license=('MIT')
+depends=('systemd-libs' 'libxkbcommon' 'libglvnd')
+makedepends=('cargo' 'pkgconf')
+install=openmouse.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    export CARGO_TARGET_DIR=target
+    cargo build --release --locked -p mouse-app
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    install -Dm755 "target/release/openmouse" "$pkgdir/usr/bin/openmouse"
+    install -Dm644 "packaging/linux/60-openmouse.rules" "$pkgdir/usr/lib/udev/rules.d/60-openmouse.rules"
+    install -Dm644 "packaging/linux/io.openmouse.OpenMouse.desktop" "$pkgdir/usr/share/applications/io.openmouse.OpenMouse.desktop"
+    install -Dm644 "packaging/linux/openmouse.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/io.openmouse.OpenMouse.png"
+}

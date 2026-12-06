@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=OpenMouse
+Comment=Lightweight open-source gaming mouse configuration app
+Exec=openmouse
+Icon=io.openmouse.OpenMouse
+Terminal=false
+Categories=Utility;HardwareSettings;
+StartupWMClass=io.openmouse.OpenMouse
+Keywords=mouse;dpi;rgb;gaming;gm320;

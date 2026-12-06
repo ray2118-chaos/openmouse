@@ -20,7 +20,7 @@ use tray::{TrayAction, TrayController, load_app_icon_rgba};
 use worker::{BgCommand, BgEvent, spawn_hardware_worker};
 
 #[cfg(windows)]
-pub mod win_ipc {
+pub mod app_ipc {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
     };
@@ -44,6 +44,14 @@ pub mod win_ipc {
     pub struct MutexGuard {
         handle: HANDLE,
         owned: bool,
+    }
+
+    impl MutexGuard {
+        pub fn set_wake(&self, _wake: Box<dyn Fn() + Send + Sync>) {}
+
+        pub fn take_focus_request(&self) -> bool {
+            false
+        }
     }
 
     impl Drop for MutexGuard {
@@ -189,19 +197,190 @@ pub mod win_ipc {
 }
 
 #[cfg(not(windows))]
-pub mod win_ipc {
-    pub struct MutexGuard;
-    pub struct EventGuard;
-    impl EventGuard {
-        pub fn is_signaled(&self) -> bool {
-            false
+pub mod app_ipc {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    fn sock_path(kind: &str) -> PathBuf {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let uid = unsafe { libc_uid() };
+        dir.join(format!("openmouse-{uid}-{kind}.sock"))
+    }
+
+    #[cfg(unix)]
+    fn libc_uid() -> String {
+        std::env::var("UID")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "user".into())
+    }
+
+    type WakeCb = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
+    pub struct MutexGuard {
+        path: PathBuf,
+        stop: Arc<AtomicBool>,
+        focus_req: Arc<AtomicBool>,
+        wake_cb: WakeCb,
+    }
+
+    impl MutexGuard {
+        pub fn set_wake(&self, wake: Box<dyn Fn() + Send + Sync>) {
+            if let Ok(mut g) = self.wake_cb.lock() {
+                *g = Some(wake);
+            }
+        }
+
+        pub fn take_focus_request(&self) -> bool {
+            self.focus_req.swap(false, Ordering::SeqCst)
         }
     }
-    pub fn acquire_gui_or_wake_existing() -> Option<MutexGuard> {
-        Some(MutexGuard)
+
+    impl Drop for MutexGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = UnixStream::connect(&self.path);
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+
+    pub struct EventGuard(Arc<AtomicBool>);
+
+    impl EventGuard {
+        pub fn is_signaled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    fn bind_or_signal(path: &PathBuf, msg: &[u8]) -> Result<UnixListener, ()> {
+        if path.exists() {
+            if let Ok(mut s) = UnixStream::connect(path) {
+                let _ = s.write_all(msg);
+                let _ = s.flush();
+                return Err(());
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        UnixListener::bind(path).map_err(|_| ())
+    }
+
+    pub fn acquire_gui_or_wake_existing() -> Option<MutexGuard> {
+        let gui_sock = sock_path("gui");
+        let Ok(listener) = bind_or_signal(&gui_sock, b"FOCUS\n") else {
+            return None;
+        };
+
+        let tray_sock = sock_path("tray");
+        if tray_sock.exists() {
+            if let Ok(mut s) = UnixStream::connect(&tray_sock) {
+                let _ = s.write_all(b"QUIT\n");
+                let _ = s.flush();
+            }
+            for _ in 0..60 {
+                if !tray_sock.exists() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let focus_req = Arc::new(AtomicBool::new(false));
+        let wake_cb: WakeCb = Arc::new(Mutex::new(None));
+
+        let stop_c = Arc::clone(&stop);
+        let focus_c = Arc::clone(&focus_req);
+        let wake_c = Arc::clone(&wake_cb);
+        let _ = thread::Builder::new()
+            .name("openmouse-ipc".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(mut st) = stream {
+                        let mut buf = [0u8; 32];
+                        let n = st.read(&mut buf).unwrap_or(0);
+                        if std::str::from_utf8(&buf[..n])
+                            .unwrap_or("")
+                            .contains("FOCUS")
+                        {
+                            focus_c.store(true, Ordering::SeqCst);
+                            if let Ok(g) = wake_c.lock()
+                                && let Some(cb) = g.as_ref()
+                            {
+                                cb();
+                            }
+                        }
+                    }
+                }
+            });
+
+        Some(MutexGuard {
+            path: gui_sock,
+            stop,
+            focus_req,
+            wake_cb,
+        })
+    }
+
     pub fn acquire_tray_daemon() -> Option<(MutexGuard, EventGuard)> {
-        Some((MutexGuard, EventGuard))
+        let gui_sock = sock_path("gui");
+        for _ in 0..50 {
+            if !gui_sock.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let tray_sock = sock_path("tray");
+        let Ok(listener) = bind_or_signal(&tray_sock, b"PING\n") else {
+            return None;
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let signaled = Arc::new(AtomicBool::new(false));
+        let focus_req = Arc::new(AtomicBool::new(false));
+        let wake_cb: WakeCb = Arc::new(Mutex::new(None));
+
+        let stop_c = Arc::clone(&stop);
+        let sig_c = Arc::clone(&signaled);
+        let _ = thread::Builder::new()
+            .name("openmouse-tray-ipc".into())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_c.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(mut st) = stream {
+                        let mut buf = [0u8; 32];
+                        let n = st.read(&mut buf).unwrap_or(0);
+                        if std::str::from_utf8(&buf[..n])
+                            .unwrap_or("")
+                            .contains("QUIT")
+                        {
+                            sig_c.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            });
+
+        Some((
+            MutexGuard {
+                path: tray_sock,
+                stop,
+                focus_req,
+                wake_cb,
+            },
+            EventGuard(signaled),
+        ))
     }
 }
 
@@ -229,7 +408,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    let Some(gui_guard) = win_ipc::acquire_gui_or_wake_existing() else {
+    let Some(gui_guard) = app_ipc::acquire_gui_or_wake_existing() else {
         return Ok(());
     };
 
@@ -241,9 +420,14 @@ fn main() -> eframe::Result<()> {
         }
     };
 
+    let saved_win = load_app_state();
+    let init_w = saved_win.window_width.clamp(960.0, 3840.0);
+    let init_h = saved_win.window_height.clamp(660.0, 2160.0);
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 780.0])
-        .with_min_inner_size([960.0, 660.0]);
+        .with_app_id("io.openmouse.OpenMouse")
+        .with_inner_size([init_w, init_h])
+        .with_min_inner_size([960.0, 660.0])
+        .with_maximized(saved_win.window_maximized);
     if let Ok((rgba, width, height)) = load_app_icon_rgba() {
         viewport = viewport.with_icon(egui::IconData {
             rgba,
@@ -267,7 +451,7 @@ fn main() -> eframe::Result<()> {
 
 /// Zero-OpenGL headless tray daemon (~few MB RAM) for sound-reactive lighting & quick tray control.
 fn run_headless_tray() {
-    let Some((tray_guard, quit_ev)) = win_ipc::acquire_tray_daemon() else {
+    let Some((tray_guard, quit_ev)) = app_ipc::acquire_tray_daemon() else {
         return;
     };
 

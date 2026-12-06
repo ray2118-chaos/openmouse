@@ -50,6 +50,12 @@ pub struct AppState {
     pub os_scroll_speed: u8,
     #[serde(default = "default_saved_swatches")]
     pub saved_swatches: Vec<String>,
+    #[serde(default = "default_win_width")]
+    pub window_width: f32,
+    #[serde(default = "default_win_height")]
+    pub window_height: f32,
+    #[serde(default)]
+    pub window_maximized: bool,
     #[serde(default)]
     pub last_header_hex: Option<String>,
     #[serde(default)]
@@ -74,6 +80,12 @@ fn default_os_sensitivity() -> u8 {
 }
 fn default_os_scroll_speed() -> u8 {
     3
+}
+fn default_win_width() -> f32 {
+    1180.0
+}
+fn default_win_height() -> f32 {
+    780.0
 }
 fn default_saved_swatches() -> Vec<String> {
     vec![
@@ -103,6 +115,9 @@ impl Default for AppState {
             os_sensitivity: default_os_sensitivity(),
             os_scroll_speed: default_os_scroll_speed(),
             saved_swatches: default_saved_swatches(),
+            window_width: default_win_width(),
+            window_height: default_win_height(),
+            window_maximized: false,
             last_header_hex: None,
             last_config_hex: None,
             draft_config_hex: None,
