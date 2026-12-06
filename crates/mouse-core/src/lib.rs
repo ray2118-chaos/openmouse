@@ -12,10 +12,25 @@ pub type Result<T> = std::result::Result<T, CoreError>;
 pub enum CoreError {
     #[error("HID error: {0}")]
     Hid(String),
+    #[error("HID permission denied ({path}): {detail}")]
+    PermissionDenied { path: String, detail: String },
     #[error("Protocol / validation error: {0}")]
     Protocol(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl CoreError {
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(self, Self::PermissionDenied { .. })
+    }
+
+    pub fn permission_path(&self) -> Option<&str> {
+        match self {
+            Self::PermissionDenied { path, .. } => Some(path.as_str()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

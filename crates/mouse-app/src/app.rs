@@ -83,6 +83,9 @@ pub struct OpenMouseApp {
     saved_swatches: [RgbColor; 8],
     status_line: String,
     info_banner: String,
+    permission_denied_path: Option<String>,
+    perm_fix_in_flight: bool,
+    perm_fix_rx: Option<mpsc::Receiver<Result<(), String>>>,
 
     mouse_view: MouseViewState,
     tray: Option<TrayController>,
@@ -231,6 +234,9 @@ impl OpenMouseApp {
                 "Mouse disconnected · offline preview mode".to_string()
             },
             info_banner: String::new(),
+            permission_denied_path: None,
+            perm_fix_in_flight: false,
+            perm_fix_rx: None,
             mouse_view,
             tray,
             gui_guard,
@@ -257,7 +263,7 @@ impl OpenMouseApp {
 
     fn trigger_minimize_to_tray(&mut self, ctx: &egui::Context) {
         self.save_local_state();
-        self.spawn_tray_on_exit = true;
+        self.spawn_tray_on_exit = self.tray.is_some();
         self.quitting = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -388,6 +394,7 @@ impl OpenMouseApp {
                         if now_conn {
                             let _ = self.bg_tx.send(BgCommand::Reload);
                         } else {
+                            self.permission_denied_path = None;
                             self.status_line = "Mouse disconnected · offline preview mode".into();
                         }
                         self.push_audio_config();
@@ -397,9 +404,11 @@ impl OpenMouseApp {
                     connected,
                     snapshot,
                     status,
+                    permission_denied_path,
                 } => {
                     self.connected = connected;
                     self.status_line = status;
+                    self.permission_denied_path = permission_denied_path;
                     if let Some(mut snap) = snapshot {
                         snap.ext_bindings = self.draft_state.ext_bindings.clone();
                         let ap = snap.active_profile;
@@ -513,9 +522,18 @@ impl OpenMouseApp {
         for act in tray_acts {
             match act {
                 TrayAction::ToggleShowHide => {
-                    self.trigger_minimize_to_tray(ctx);
+                    let is_min = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+                    if is_min {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    } else {
+                        self.trigger_minimize_to_tray(ctx);
+                    }
                 }
                 TrayAction::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayAction::SwitchProfile(p) => {
@@ -1435,9 +1453,13 @@ impl OpenMouseApp {
             });
         });
         if red_slider(ui, &mut self.os_sensitivity, OS_MIN..=OS_MAX, Some(1.0)).changed() {
-            let _ = set_mouse_sensitivity(self.os_sensitivity);
+            let ok = set_mouse_sensitivity(self.os_sensitivity);
             self.mark_dirty();
-            self.info_banner = format!("Mouse sensitivity -> {}/11", self.os_sensitivity);
+            self.info_banner = if ok {
+                format!("Mouse sensitivity -> {}/11", self.os_sensitivity)
+            } else {
+                "Could not apply OS mouse sensitivity on this desktop session".to_string()
+            };
         }
 
         let scroll_supported = is_scroll_speed_supported();
@@ -1454,9 +1476,13 @@ impl OpenMouseApp {
                 });
             });
             if red_slider(ui, &mut self.os_scroll_speed, OS_MIN..=OS_MAX, Some(1.0)).changed() {
-                let _ = set_scroll_speed(self.os_scroll_speed);
+                let ok = set_scroll_speed(self.os_scroll_speed);
                 self.mark_dirty();
-                self.info_banner = format!("Scroll wheel speed -> {}/11", self.os_scroll_speed);
+                self.info_banner = if ok {
+                    format!("Scroll wheel speed -> {}/11", self.os_scroll_speed)
+                } else {
+                    "Could not apply OS scroll speed on this desktop session".to_string()
+                };
             }
         });
 
@@ -1578,6 +1604,7 @@ impl eframe::App for OpenMouseApp {
         }
 
         self.process_bg_events(&ctx);
+        self.poll_permission_fix();
 
         let cur_spec = lookup_led_mode(self.draft_state.led_mode_id);
         self.mouse_view.tick(dt, self.draft_state.led_speed);
@@ -1811,6 +1838,8 @@ impl eframe::App for OpenMouseApp {
                 );
                 hline(ui);
 
+                self.show_linux_permission_banner(ui, &ctx);
+
                 if let Some(clicked_id) = self.mouse_view.show(
                     ui,
                     self.shape,
@@ -1839,9 +1868,115 @@ impl eframe::App for OpenMouseApp {
         }
         drop(self.gui_guard.take());
         if self.spawn_tray_on_exit
-            && let Ok(exe) = std::env::current_exe()
+            && let Some(exe) = crate::current_app_executable()
         {
             let _ = std::process::Command::new(exe).arg("--tray").spawn();
+        }
+    }
+}
+
+impl OpenMouseApp {
+    fn poll_permission_fix(&mut self) {
+        if let Some(rx) = &self.perm_fix_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.perm_fix_in_flight = false;
+            self.perm_fix_rx = None;
+            match res {
+                Ok(()) => {
+                    self.info_banner = "USB permissions updated. Reconnecting...".into();
+                    let _ = self.bg_tx.send(BgCommand::Reload);
+                }
+                Err(err) => {
+                    self.info_banner = err;
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn show_linux_permission_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(ref path) = self.permission_denied_path.clone() else {
+            return;
+        };
+        const RULES: &str = include_str!("../../../packaging/linux/60-openmouse.rules");
+
+        ui.add_space(6.0);
+        egui::Frame::new()
+            .fill(t::ACCENT_TINT)
+            .stroke(Stroke::new(1.0, t::ACCENT))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Permission denied opening {path}. Linux requires a udev rule (60-openmouse.rules) for non-root mouse access."
+                        ))
+                        .size(12.5)
+                        .color(t::TEXT),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let fix_lbl = if self.perm_fix_in_flight {
+                        "Applying udev rule..."
+                    } else {
+                        "Fix USB Permissions"
+                    };
+                    if glow_button(ui, fix_lbl, true, !self.perm_fix_in_flight).clicked() {
+                        self.perm_fix_in_flight = true;
+                        let (tx, rx) = mpsc::channel();
+                        self.perm_fix_rx = Some(rx);
+                        let wake_ctx = ctx.clone();
+                        std::thread::Builder::new()
+                            .name("openmouse-udev-fix".into())
+                            .spawn(move || {
+                                let res = install_linux_udev_rules(RULES);
+                                let _ = tx.send(res);
+                                wake_ctx.request_repaint();
+                            })
+                            .ok();
+                    }
+                    if glow_button(ui, "Copy sudo Command", false, true).clicked() {
+                        let cmd = format!(
+                            "printf '%s\\n' '{}' | sudo tee /etc/udev/rules.d/60-openmouse.rules >/dev/null && sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw --subsystem-match=usb",
+                            RULES.trim_end().replace('\'', "'\\''")
+                        );
+                        ctx.copy_text(cmd);
+                        self.info_banner =
+                            "Copied udev install command to clipboard. Run in terminal, then click Reload."
+                                .into();
+                    }
+                    if glow_button(ui, "Retry", false, true).clicked() {
+                        let _ = self.bg_tx.send(BgCommand::Reload);
+                    }
+                });
+            });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn show_linux_permission_banner(&mut self, _ui: &mut egui::Ui, _ctx: &egui::Context) {}
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_udev_rules(rules: &str) -> Result<(), String> {
+    let script = format!(
+        "cat <<'OPENMOUSE_RULES_EOF' > /etc/udev/rules.d/60-openmouse.rules\n{}\nOPENMOUSE_RULES_EOF\nchmod 0644 /etc/udev/rules.d/60-openmouse.rules\nudevadm control --reload-rules\nudevadm trigger --subsystem-match=hidraw --subsystem-match=usb || true",
+        rules.trim_end()
+    );
+    let out = std::process::Command::new("pkexec")
+        .args(["sh", "-c", &script])
+        .output()
+        .map_err(|e| format!("Could not launch pkexec: {e}. Use 'Copy sudo Command' instead."))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.is_empty() {
+            Err("Permission setup was cancelled or failed.".to_string())
+        } else {
+            Err(format!("Permission setup failed: {stderr}"))
         }
     }
 }

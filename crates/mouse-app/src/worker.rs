@@ -37,6 +37,7 @@ pub enum BgEvent {
         connected: bool,
         snapshot: Option<MouseStateSnapshot>,
         status: String,
+        permission_denied_path: Option<String>,
     },
     RuntimeSynced(MouseStateSnapshot),
     Saved {
@@ -63,6 +64,8 @@ where
         .spawn(move || {
             let mut driver: Box<dyn MouseDriver> = open_first_or_offline();
             let mut prev_conn = driver.is_connected();
+            let mut last_load_ok = false;
+            let mut perm_denied_path: Option<String> = None;
             let mut last_known_snap: Option<MouseStateSnapshot> = None;
 
             let mut audio_active = false;
@@ -101,9 +104,12 @@ where
                         BgCommand::Reload => {
                             driver = open_first_or_offline();
                             if driver.is_connected() {
+                                prev_conn = true;
                                 match driver.read_state() {
                                     Ok(snap) => {
                                         let id = driver.identity();
+                                        last_load_ok = true;
+                                        perm_denied_path = None;
                                         last_known_snap = Some(snap.clone());
                                         let _ = tx.send(BgEvent::Loaded {
                                             connected: true,
@@ -114,22 +120,36 @@ where
                                                 id.vid,
                                                 id.pid
                                             ),
+                                            permission_denied_path: None,
                                         });
                                     }
                                     Err(e) => {
+                                        last_load_ok = false;
+                                        let p_path = e.permission_path().map(str::to_string);
+                                        perm_denied_path = p_path.clone();
+                                        let status = if let Some(ref path) = p_path {
+                                            format!("USB permission denied ({path})")
+                                        } else {
+                                            format!("Read error: {e}")
+                                        };
                                         let _ = tx.send(BgEvent::Loaded {
                                             connected: false,
                                             snapshot: None,
-                                            status: format!("Read error: {e}"),
+                                            status,
+                                            permission_denied_path: p_path,
                                         });
                                     }
                                 }
                             } else {
+                                prev_conn = false;
+                                last_load_ok = false;
+                                perm_denied_path = None;
                                 last_known_snap = None;
                                 let _ = tx.send(BgEvent::Loaded {
                                     connected: false,
                                     snapshot: None,
                                     status: "Mouse disconnected · offline preview mode".into(),
+                                    permission_denied_path: None,
                                 });
                             }
                             wake();
@@ -203,13 +223,26 @@ where
                     let now_conn = driver.is_connected();
                     if now_conn != prev_conn {
                         prev_conn = now_conn;
+                        if !now_conn {
+                            last_load_ok = false;
+                            perm_denied_path = None;
+                            last_known_snap = None;
+                        }
                         let _ = tx.send(BgEvent::ConnectionChanged(now_conn));
+                        wake();
+                    } else if now_conn
+                        && !last_load_ok
+                        && let Some(ref p) = perm_denied_path
+                        && mouse_devices::gm320::is_hid_path_accessible(p)
+                    {
+                        perm_denied_path = None;
+                        let _ = tx.send(BgEvent::ConnectionChanged(true));
                         wake();
                     }
                 }
 
                 // Background safety sync (~1s) ensures hardware DPI/Profile clicks always mirror to UI
-                if prev_conn && last_sync_poll.elapsed() >= Duration::from_millis(950) {
+                if prev_conn && last_load_ok && last_sync_poll.elapsed() >= Duration::from_millis(950) {
                     last_sync_poll = Instant::now();
                     if let Some(ref cur) = last_known_snap
                         && let Ok(Some(synced)) = driver.read_runtime_sync(cur)

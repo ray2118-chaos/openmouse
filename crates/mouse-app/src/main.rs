@@ -210,14 +210,19 @@ pub mod app_ipc {
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let uid = unsafe { libc_uid() };
+        let uid = process_uid();
         dir.join(format!("openmouse-{uid}-{kind}.sock"))
     }
 
     #[cfg(unix)]
-    fn libc_uid() -> String {
+    fn process_uid() -> String {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return meta.uid().to_string();
+        }
         std::env::var("UID")
             .or_else(|_| std::env::var("USER"))
+            .or_else(|_| std::env::var("LOGNAME"))
             .unwrap_or_else(|_| "user".into())
     }
 
@@ -278,15 +283,20 @@ pub mod app_ipc {
 
         let tray_sock = sock_path("tray");
         if tray_sock.exists() {
-            if let Ok(mut s) = UnixStream::connect(&tray_sock) {
-                let _ = s.write_all(b"QUIT\n");
-                let _ = s.flush();
-            }
-            for _ in 0..60 {
-                if !tray_sock.exists() {
-                    break;
+            match UnixStream::connect(&tray_sock) {
+                Ok(mut s) => {
+                    let _ = s.write_all(b"QUIT\n");
+                    let _ = s.flush();
+                    for _ in 0..60 {
+                        if !tray_sock.exists() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
                 }
-                thread::sleep(Duration::from_millis(50));
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tray_sock);
+                }
             }
         }
 
@@ -332,11 +342,17 @@ pub mod app_ipc {
 
     pub fn acquire_tray_daemon() -> Option<(MutexGuard, EventGuard)> {
         let gui_sock = sock_path("gui");
-        for _ in 0..50 {
-            if !gui_sock.exists() {
-                break;
+        if gui_sock.exists() {
+            if UnixStream::connect(&gui_sock).is_ok() {
+                for _ in 0..50 {
+                    if !gui_sock.exists() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            } else {
+                let _ = std::fs::remove_file(&gui_sock);
             }
-            thread::sleep(Duration::from_millis(50));
         }
 
         let tray_sock = sock_path("tray");
@@ -644,11 +660,20 @@ fn run_headless_tray() {
     drop(quit_ev);
     drop(tray_guard);
 
-    if reopen_gui
-        && let Ok(exe) = std::env::current_exe()
-    {
+    if reopen_gui && let Some(exe) = current_app_executable() {
         let _ = std::process::Command::new(exe).spawn();
     }
+}
+
+pub fn current_app_executable() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        let p = std::path::PathBuf::from(appimage);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    std::env::current_exe().ok()
 }
 
 #[cfg(windows)]

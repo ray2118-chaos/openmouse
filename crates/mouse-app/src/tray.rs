@@ -113,9 +113,9 @@ mod unix_menu {
             let root = Menu::new();
             let show = MenuItem::new("Show / Hide OpenMouse", true, None);
             let p0 = CheckMenuItem::new("Profile: Office", true, true, None);
-            let p1 = CheckMenuItem::new("Profile: Gaming", true, false, None);
-            let p2 = CheckMenuItem::new("Profile: Media", true, false, None);
-            let p3 = CheckMenuItem::new("Profile: Custom", true, false, None);
+            let p1 = CheckMenuItem::new("Profile: Game I", true, false, None);
+            let p2 = CheckMenuItem::new("Profile: Game II", true, false, None);
+            let p3 = CheckMenuItem::new("Profile: Game III", true, false, None);
             let sound = CheckMenuItem::new("Sound Reactive", true, false, None);
             let quit = MenuItem::new("Quit OpenMouse", true, None);
 

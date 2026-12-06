@@ -8,8 +8,16 @@ ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
 install -m 755 "$SCRIPT_DIR/openmouse" "$BIN_DIR/openmouse"
-install -m 644 "$SCRIPT_DIR/io.openmouse.OpenMouse.desktop" "$APP_DIR/io.openmouse.OpenMouse.desktop"
+sed "s|^Exec=openmouse\$|Exec=${BIN_DIR}/openmouse|" "$SCRIPT_DIR/io.openmouse.OpenMouse.desktop" > "$APP_DIR/io.openmouse.OpenMouse.desktop"
+chmod 644 "$APP_DIR/io.openmouse.OpenMouse.desktop"
 install -m 644 "$SCRIPT_DIR/openmouse.png" "$ICON_DIR/io.openmouse.OpenMouse.png"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+fi
 
 echo "Installed binary to $BIN_DIR/openmouse"
 echo "Installing USB udev rules to /etc/udev/rules.d/60-openmouse.rules (requires sudo)..."

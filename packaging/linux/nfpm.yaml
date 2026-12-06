@@ -9,9 +9,17 @@ maintainer: "OpenMouse Contributors"
 description: "Lightweight open-source gaming mouse configuration app"
 homepage: "https://github.com/ray2118-chaos/openmouse"
 license: "MIT"
-depends:
-  - libudev1|systemd-udev
-  - libxkbcommon0
+overrides:
+  deb:
+    depends:
+      - libudev1 | systemd-udev
+      - libxkbcommon0
+      - libgl1
+  rpm:
+    depends:
+      - systemd-libs
+      - libxkbcommon
+      - libglvnd-glx
 contents:
   - src: ./target/release/openmouse
     dst: /usr/bin/openmouse

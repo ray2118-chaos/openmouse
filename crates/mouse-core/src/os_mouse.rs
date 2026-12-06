@@ -103,10 +103,12 @@ mod platform {
 mod platform {
     use super::*;
     use std::process::Command;
+    use std::sync::OnceLock;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum LinuxDesktop {
         Gnome,
+        Cinnamon,
         Kde,
         Other,
     }
@@ -120,7 +122,9 @@ mod platform {
         .to_lowercase();
         if env_str.contains("kde") || env_str.contains("plasma") {
             LinuxDesktop::Kde
-        } else if env_str.contains("gnome") || env_str.contains("cinnamon") || env_str.contains("unity")
+        } else if env_str.contains("cinnamon") {
+            LinuxDesktop::Cinnamon
+        } else if env_str.contains("gnome") || env_str.contains("unity") || env_str.contains("budgie")
         {
             LinuxDesktop::Gnome
         } else {
@@ -140,13 +144,165 @@ mod platform {
         clamp_level(lvl as u8)
     }
 
-    fn kde_tool(base: &str) -> Option<String> {
-        for cand in [format!("{base}6"), format!("{base}5")] {
-            if Command::new(&cand).arg("--help").output().is_ok() {
-                return Some(cand);
+    fn kde_read_tool() -> Option<&'static str> {
+        static CACHE: OnceLock<Option<String>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                for cand in ["kreadconfig6", "kreadconfig5"] {
+                    if Command::new(cand).arg("--help").output().is_ok() {
+                        return Some(cand.to_string());
+                    }
+                }
+                None
+            })
+            .as_deref()
+    }
+
+    fn kde_write_tool() -> Option<&'static str> {
+        static CACHE: OnceLock<Option<String>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                for cand in ["kwriteconfig6", "kwriteconfig5"] {
+                    if Command::new(cand).arg("--help").output().is_ok() {
+                        return Some(cand.to_string());
+                    }
+                }
+                None
+            })
+            .as_deref()
+    }
+
+    fn kwin_pointer_devices() -> Vec<String> {
+        let Ok(out) = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.KWin",
+                "--object-path",
+                "/org/kde/KWin/InputDevice",
+                "--method",
+                "org.kde.KWin.InputDeviceManager.ListPointers",
+            ])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut all_devs = Vec::new();
+        let mut rest = text.as_ref();
+        while let Some(start) = rest.find('\'') {
+            let after = &rest[start + 1..];
+            if let Some(end) = after.find('\'') {
+                let dev = &after[..end];
+                if !dev.is_empty() {
+                    all_devs.push(dev.to_string());
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
             }
         }
-        None
+        if all_devs.is_empty() {
+            return all_devs;
+        }
+
+        // Prefer Instant / GM320 mouse devices (VID 0x30FA = 12538) when connected,
+        // otherwise target physical non-touchpad, non-virtual pointer devices.
+        let mut gm320_mice = Vec::new();
+        let mut physical_mice = Vec::new();
+        for dev in &all_devs {
+            let obj_path = format!("/org/kde/KWin/InputDevice/{dev}");
+            let Ok(props_out) = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.kde.KWin",
+                    "--object-path",
+                    &obj_path,
+                    "--method",
+                    "org.freedesktop.DBus.Properties.GetAll",
+                    "org.kde.KWin.InputDevice",
+                ])
+                .output()
+            else {
+                continue;
+            };
+            if !props_out.status.success() {
+                continue;
+            }
+            let props = String::from_utf8_lossy(&props_out.stdout);
+            let is_touchpad = props.contains("Touchpad") || props.contains("'touchpad': <true>");
+            let is_virtual = props.contains("virtual") || props.contains("XTEST");
+            let is_kbd = props.contains("Keyboard");
+            let is_instant = props.contains("'vendor': <uint32 12538>")
+                || props.contains("'vendor': <12538>");
+            if is_instant && !is_kbd {
+                gm320_mice.push(dev.clone());
+            } else if !is_touchpad && !is_virtual && !is_kbd {
+                physical_mice.push(dev.clone());
+            }
+        }
+        if !gm320_mice.is_empty() {
+            gm320_mice
+        } else if !physical_mice.is_empty() {
+            physical_mice
+        } else {
+            all_devs
+        }
+    }
+
+    fn kwin_get_double_prop(dev: &str, prop: &str) -> Option<f32> {
+        let obj_path = format!("/org/kde/KWin/InputDevice/{dev}");
+        let out = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.KWin",
+                "--object-path",
+                &obj_path,
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.kde.KWin.InputDevice",
+                prop,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let start = s.find('<')?;
+        let end = s[start + 1..].find('>')?;
+        let inner = s[start + 1..start + 1 + end].trim();
+        let num = inner.strip_prefix("double ").unwrap_or(inner).trim();
+        num.parse::<f32>().ok()
+    }
+
+    fn kwin_set_double_prop(dev: &str, prop: &str, val: f32) -> bool {
+        let obj_path = format!("/org/kde/KWin/InputDevice/{dev}");
+        Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.kde.KWin",
+                "--object-path",
+                &obj_path,
+                "--method",
+                "org.freedesktop.DBus.Properties.Set",
+                "org.kde.KWin.InputDevice",
+                prop,
+                &format!("<double {val:.3}>"),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 
     fn kde_reconfigure_kwin() {
@@ -187,7 +343,7 @@ mod platform {
         let text = String::from_utf8_lossy(&out.stdout);
         let mut ids = Vec::new();
         for line in text.lines() {
-            if !line.contains("slave  pointer") {
+            if !line.contains("slave") || !line.contains("pointer") || line.contains("XTEST") {
                 continue;
             }
             if let Some(pos) = line.find("id=") {
@@ -201,22 +357,38 @@ mod platform {
         ids
     }
 
+    fn gsettings_get_speed(schema: &str) -> Option<u8> {
+        let out = Command::new("gsettings")
+            .args(["get", schema, "speed"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout);
+        let v: f32 = s.trim().parse().ok()?;
+        Some(unit_range_to_level(v))
+    }
+
+    fn gsettings_set_speed(schema: &str, scaled: f32) -> bool {
+        Command::new("gsettings")
+            .args(["set", schema, "speed", &format!("{scaled:.3}")])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
     pub fn get_mouse_sensitivity() -> Option<u8> {
         match detect_desktop() {
-            LinuxDesktop::Gnome => {
-                let out = Command::new("gsettings")
-                    .args(["get", "org.gnome.desktop.peripherals.mouse", "speed"])
-                    .output()
-                    .ok()?;
-                if !out.status.success() {
-                    return None;
-                }
-                let s = String::from_utf8_lossy(&out.stdout);
-                let v: f32 = s.trim().parse().ok()?;
-                Some(unit_range_to_level(v))
-            }
+            LinuxDesktop::Gnome => gsettings_get_speed("org.gnome.desktop.peripherals.mouse"),
+            LinuxDesktop::Cinnamon => gsettings_get_speed("org.cinnamon.desktop.peripherals.mouse"),
             LinuxDesktop::Kde => {
-                let reader = kde_tool("kreadconfig")?;
+                for dev in kwin_pointer_devices() {
+                    if let Some(v) = kwin_get_double_prop(&dev, "pointerAcceleration") {
+                        return Some(unit_range_to_level(v));
+                    }
+                }
+                let reader = kde_read_tool()?;
                 let out = Command::new(reader)
                     .args([
                         "--file",
@@ -259,37 +431,39 @@ mod platform {
     pub fn set_mouse_sensitivity(level: u8) -> bool {
         let scaled = level_to_unit_range(level);
         match detect_desktop() {
-            LinuxDesktop::Gnome => Command::new("gsettings")
-                .args([
-                    "set",
-                    "org.gnome.desktop.peripherals.mouse",
-                    "speed",
-                    &format!("{scaled:.3}"),
-                ])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false),
+            LinuxDesktop::Gnome => {
+                gsettings_set_speed("org.gnome.desktop.peripherals.mouse", scaled)
+            }
+            LinuxDesktop::Cinnamon => {
+                gsettings_set_speed("org.cinnamon.desktop.peripherals.mouse", scaled)
+            }
             LinuxDesktop::Kde => {
-                let Some(writer) = kde_tool("kwriteconfig") else {
-                    return false;
-                };
-                let ok = Command::new(writer)
-                    .args([
-                        "--file",
-                        "kcminputrc",
-                        "--group",
-                        "Mouse",
-                        "--key",
-                        "XLbInptPointerAcceleration",
-                        &format!("{scaled:.3}"),
-                    ])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if ok {
-                    kde_reconfigure_kwin();
+                let mut dbus_ok = false;
+                for dev in kwin_pointer_devices() {
+                    if kwin_set_double_prop(&dev, "pointerAcceleration", scaled) {
+                        dbus_ok = true;
+                    }
                 }
-                ok
+                let mut cfg_ok = false;
+                if let Some(writer) = kde_write_tool() {
+                    cfg_ok = Command::new(writer)
+                        .args([
+                            "--file",
+                            "kcminputrc",
+                            "--group",
+                            "Mouse",
+                            "--key",
+                            "XLbInptPointerAcceleration",
+                            &format!("{scaled:.3}"),
+                        ])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if cfg_ok && !dbus_ok {
+                        kde_reconfigure_kwin();
+                    }
+                }
+                dbus_ok || cfg_ok
             }
             LinuxDesktop::Other => {
                 let mut any = false;
@@ -312,7 +486,12 @@ mod platform {
         if detect_desktop() != LinuxDesktop::Kde {
             return None;
         }
-        let reader = kde_tool("kreadconfig")?;
+        for dev in kwin_pointer_devices() {
+            if let Some(factor) = kwin_get_double_prop(&dev, "scrollFactor") {
+                return Some(clamp_level((factor * 3.0).round() as u8));
+            }
+        }
+        let reader = kde_read_tool()?;
         let out = Command::new(reader)
             .args([
                 "--file",
@@ -336,27 +515,33 @@ mod platform {
         if detect_desktop() != LinuxDesktop::Kde {
             return false;
         }
-        let Some(writer) = kde_tool("kwriteconfig") else {
-            return false;
-        };
         let factor = (clamp_level(level) as f32 / 3.0).clamp(0.2, 4.0);
-        let ok = Command::new(writer)
-            .args([
-                "--file",
-                "kcminputrc",
-                "--group",
-                "Mouse",
-                "--key",
-                "ScrollFactor",
-                &format!("{factor:.2}"),
-            ])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            kde_reconfigure_kwin();
+        let mut dbus_ok = false;
+        for dev in kwin_pointer_devices() {
+            if kwin_set_double_prop(&dev, "scrollFactor", factor) {
+                dbus_ok = true;
+            }
         }
-        ok
+        let mut cfg_ok = false;
+        if let Some(writer) = kde_write_tool() {
+            cfg_ok = Command::new(writer)
+                .args([
+                    "--file",
+                    "kcminputrc",
+                    "--group",
+                    "Mouse",
+                    "--key",
+                    "ScrollFactor",
+                    &format!("{factor:.2}"),
+                ])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if cfg_ok && !dbus_ok {
+                kde_reconfigure_kwin();
+            }
+        }
+        dbus_ok || cfg_ok
     }
 
     pub fn is_scroll_speed_supported() -> bool {

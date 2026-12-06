@@ -173,7 +173,17 @@ impl Gm320Driver {
             let api = HidApi::new().map_err(|e| CoreError::Hid(e.to_string()))?;
             let cpath = CString::new(fresh.path.as_str())
                 .map_err(|e| CoreError::Hid(format!("Invalid HID path: {e}")))?;
-            let hd = api.open_path(&cpath).map_err(|e| CoreError::Hid(e.to_string()))?;
+            let hd = api.open_path(&cpath).map_err(|e| {
+                let msg = e.to_string();
+                if is_permission_denied_error(&fresh.path, &msg) {
+                    CoreError::PermissionDenied {
+                        path: fresh.path.clone(),
+                        detail: msg,
+                    }
+                } else {
+                    CoreError::Hid(msg)
+                }
+            })?;
             self.identity = fresh;
             self.dev = Some(hd);
         }
@@ -755,6 +765,7 @@ where
             let mut buf = [0u8; 64];
             while !stop_flag.load(Ordering::Relaxed) {
                 let mut found_path: Option<CString> = None;
+                let mut backoff_ticks = 8;
                 if let Ok(api) = HidApi::new() {
                     'scan: for &pid in PRODUCT_IDS {
                         for info in api.device_list() {
@@ -767,40 +778,53 @@ where
                             }
                         }
                     }
-                    if let Some(cpath) = found_path
-                        && let Ok(dev) = api.open_path(&cpath)
-                    {
-                        while !stop_flag.load(Ordering::Relaxed) {
-                            match dev.read_timeout(&mut buf, 250) {
-                                Ok(n) if n >= 3 && buf[0] == EVENT_REPORT_ID => {
-                                    let code = buf[1];
-                                    let value = buf[2];
-                                    let pressed = (value & 0x80) == 0;
-                                    if code == 0xF8 && pressed {
-                                        on_event(HardwareEvent::ButtonEdge { ui_id: "4", pressed: true });
-                                        on_event(HardwareEvent::SyncRequested);
-                                    } else if code == 0x03 && pressed {
-                                        on_event(HardwareEvent::ButtonEdge { ui_id: "5", pressed: true });
-                                        on_event(HardwareEvent::SyncRequested);
-                                    } else if (0xF0..=0xF7).contains(&code) && pressed {
-                                        if let Some(bdef) = lookup_button_by_slot(code - 0xF0) {
-                                            on_event(HardwareEvent::ButtonEdge {
-                                                ui_id: bdef.ui_id,
-                                                pressed: true,
-                                            });
+                    if let Some(cpath) = found_path {
+                        match api.open_path(&cpath) {
+                            Ok(dev) => {
+                                while !stop_flag.load(Ordering::Relaxed) {
+                                    match dev.read_timeout(&mut buf, 250) {
+                                        Ok(n) if n >= 3 && buf[0] == EVENT_REPORT_ID => {
+                                            let code = buf[1];
+                                            let value = buf[2];
+                                            let pressed = (value & 0x80) == 0;
+                                            if code == 0xF8 && pressed {
+                                                on_event(HardwareEvent::ButtonEdge {
+                                                    ui_id: "4",
+                                                    pressed: true,
+                                                });
+                                                on_event(HardwareEvent::SyncRequested);
+                                            } else if code == 0x03 && pressed {
+                                                on_event(HardwareEvent::ButtonEdge {
+                                                    ui_id: "5",
+                                                    pressed: true,
+                                                });
+                                                on_event(HardwareEvent::SyncRequested);
+                                            } else if (0xF0..=0xF7).contains(&code) && pressed {
+                                                if let Some(bdef) =
+                                                    lookup_button_by_slot(code - 0xF0)
+                                                {
+                                                    on_event(HardwareEvent::ButtonEdge {
+                                                        ui_id: bdef.ui_id,
+                                                        pressed: true,
+                                                    });
+                                                }
+                                                on_event(HardwareEvent::SyncRequested);
+                                            } else if (1..=0x0F).contains(&code) {
+                                                on_event(HardwareEvent::SyncRequested);
+                                            }
                                         }
-                                        on_event(HardwareEvent::SyncRequested);
-                                    } else if (1..=0x0F).contains(&code) {
-                                        on_event(HardwareEvent::SyncRequested);
+                                        Ok(_) => {}
+                                        Err(_) => break,
                                     }
                                 }
-                                Ok(_) => {}
-                                Err(_) => break,
+                            }
+                            Err(_) => {
+                                backoff_ticks = 16;
                             }
                         }
                     }
                 }
-                for _ in 0..8 {
+                for _ in 0..backoff_ticks {
                     if stop_flag.load(Ordering::Relaxed) {
                         break;
                     }
@@ -809,4 +833,30 @@ where
             }
         })
         .expect("spawn gm320-ff00 thread")
+}
+
+#[cfg(target_os = "linux")]
+fn is_permission_denied_error(path: &str, msg: &str) -> bool {
+    if msg.to_ascii_lowercase().contains("permission denied") {
+        return true;
+    }
+    matches!(
+        std::fs::OpenOptions::new().read(true).write(true).open(path),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_permission_denied_error(_path: &str, msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("permission denied")
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_hid_path_accessible(path: &str) -> bool {
+    std::fs::OpenOptions::new().read(true).write(true).open(path).is_ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_hid_path_accessible(_path: &str) -> bool {
+    true
 }
