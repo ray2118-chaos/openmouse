@@ -428,6 +428,16 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([init_w, init_h])
         .with_min_inner_size([960.0, 660.0])
         .with_maximized(saved_win.window_maximized);
+    if let (Some(wx), Some(wy)) = (saved_win.window_x, saved_win.window_y)
+        && wx.is_finite()
+        && wy.is_finite()
+        && wx > -4000.0
+        && wy > -4000.0
+        && wx < 8000.0
+        && wy < 4000.0
+    {
+        viewport = viewport.with_position(egui::Pos2::new(wx, wy));
+    }
     if let Ok((rgba, width, height)) = load_app_icon_rgba() {
         viewport = viewport.with_icon(egui::IconData {
             rgba,

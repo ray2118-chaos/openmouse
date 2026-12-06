@@ -57,6 +57,10 @@ pub struct AppState {
     #[serde(default)]
     pub window_maximized: bool,
     #[serde(default)]
+    pub window_x: Option<f32>,
+    #[serde(default)]
+    pub window_y: Option<f32>,
+    #[serde(default)]
     pub last_header_hex: Option<String>,
     #[serde(default)]
     pub last_config_hex: Option<String>,
@@ -118,6 +122,8 @@ impl Default for AppState {
             window_width: default_win_width(),
             window_height: default_win_height(),
             window_maximized: false,
+            window_x: None,
+            window_y: None,
             last_header_hex: None,
             last_config_hex: None,
             draft_config_hex: None,

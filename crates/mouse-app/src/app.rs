@@ -97,6 +97,8 @@ pub struct OpenMouseApp {
     window_width: f32,
     window_height: f32,
     window_maximized: bool,
+    window_x: Option<f32>,
+    window_y: Option<f32>,
 }
 
 impl OpenMouseApp {
@@ -178,6 +180,8 @@ impl OpenMouseApp {
         let win_w = saved.window_width.clamp(960.0, 3840.0);
         let win_h = saved.window_height.clamp(660.0, 2160.0);
         let win_max = saved.window_maximized;
+        let win_x = saved.window_x;
+        let win_y = saved.window_y;
 
         let mut mouse_view = MouseViewState {
             selected_btn: saved.selected_btn,
@@ -240,6 +244,8 @@ impl OpenMouseApp {
             window_width: win_w,
             window_height: win_h,
             window_maximized: win_max,
+            window_x: win_x,
+            window_y: win_y,
         };
 
         if connected_init {
@@ -286,6 +292,8 @@ impl OpenMouseApp {
             window_width: self.window_width,
             window_height: self.window_height,
             window_maximized: self.window_maximized,
+            window_x: self.window_x,
+            window_y: self.window_y,
             last_header_hex: Some(hex_encode(&self.orig_state.header_bytes)),
             last_config_hex: Some(hex_encode(&self.orig_state.raw_config)),
             draft_config_hex: if self.dirty {
@@ -1529,13 +1537,28 @@ impl eframe::App for OpenMouseApp {
         // Smooth audio level bar interpolation
         self.audio_level_ui += (self.audio_level - self.audio_level_ui) * (dt * 14.0).min(1.0);
 
-        let cur_max = ctx.input(|i| i.viewport().maximized.unwrap_or(self.window_maximized));
+        let (cur_max, cur_min, outer_rect) = ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.maximized.unwrap_or(self.window_maximized),
+                vp.minimized.unwrap_or(false),
+                vp.outer_rect,
+            )
+        });
         self.window_maximized = cur_max;
-        if !cur_max {
+        if !cur_max && !cur_min {
             let sz = ctx.content_rect().size();
             if sz.x >= 960.0 && sz.y >= 660.0 {
                 self.window_width = sz.x;
                 self.window_height = sz.y;
+            }
+            if let Some(or) = outer_rect
+                && or.left() > -4000.0
+                && or.top() > -4000.0
+                && or.width() > 200.0
+            {
+                self.window_x = Some(or.left());
+                self.window_y = Some(or.top());
             }
         }
 
